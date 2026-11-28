@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DEAD SECTOR — Zombie Shooter</title>
+  <link rel="stylesheet" href="./src/style.css" />
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div id="crt"></div>
+
+  <!-- ==================== LOADING ==================== -->
+  <div id="screen-loading" class="screen active">
+    <div class="load-box">
+      <div class="load-title">DEAD&nbsp;SECTOR</div>
+      <div class="load-sub">ЗАГРУЗКА АРСЕНАЛА…</div>
+      <div class="load-bar"><div id="load-fill"></div></div>
+      <div id="load-status" class="load-status">инициализация…</div>
+    </div>
+  </div>
+
+  <!-- ==================== MAIN MENU ==================== -->
+  <div id="screen-menu" class="screen">
+    <div class="menu-left">
+      <div class="title-block">
+        <div class="title-kicker">// КАРАНТИННАЯ ЗОНА 7</div>
+        <h1 class="title">DEAD<br/>SECTOR</h1>
+        <div class="title-sub"><span>ZOMBIE&nbsp;SHOOTER</span></div>
+      </div>
+      <nav class="menu-buttons">
+        <button class="mbtn primary" data-action="play"><i>▶</i><span>ИГРАТЬ</span><em>высадка в зону</em></button>
+        <button class="mbtn" data-action="settings"><i>⚙</i><span>НАСТРОЙКИ</span><em>графика · игра</em></button>
+        <button class="mbtn" data-action="controls"><i>⌨</i><span>УПРАВЛЕНИЕ</span><em>клавиши и мышь</em></button>
+        <button class="mbtn" data-action="credits"><i>☾</i><span>ОБ ИГРЕ</span><em>авторы моделей</em></button>
+        <button class="mbtn danger" data-action="quit"><i>✖</i><span>ВЫХОД</span></button>
+      </nav>
+      <div class="version">v1.0 · WebGL2 · three.js</div>
+    </div>
+    <div class="menu-right">
+      <div class="tip-card">
+        <div class="tip-head">СИТУАЦИЯ</div>
+        <p>Связь с гарнизоном потеряна. Держись на позиции, отбивай волны заражённых и уходи глубже в сектор.</p>
+        <div class="tip-stats">
+          <div><b id="stat-best">0</b><span>лучшая волна</span></div>
+          <div><b id="stat-score">0</b><span>рекорд счёта</span></div>
+        </div>
+      </div>
+    </div>
+      <div class="menu-footer">
+        <span>модели: Sketchfab · LxNazarov &amp; Cransh · CC&nbsp;BY&nbsp;4.0</span>
+        <span class="dot">●</span>
+        <span>нажми «ИГРАТЬ» и захвати мышь</span>
+      </div>
+  </div>
+
+  <!-- ==================== SETTINGS ==================== -->
+  <div id="screen-settings" class="screen">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>НАСТРОЙКИ</h2>
+        <div class="tabs">
+          <button class="tab active" data-tab="graphics">ГРАФИКА</button>
+          <button class="tab" data-tab="game">ИГРА</button>
+          <button class="tab" data-tab="controls">УПРАВЛЕНИЕ</button>
+        </div>
+      </div>
+
+      <div class="panel-body">
+        <!-- GRAPHICS -->
+        <div class="tab-pane active" data-pane="graphics">
+          <div class="row row-seg">
+            <label>Пресет качества</label>
+            <div class="seg" id="seg-preset">
+              <button data-val="low">НИЗКАЯ</button>
+              <button data-val="medium">СРЕДНЯЯ</button>
+              <button data-val="high">ВЫСОКАЯ</button>
+              <button data-val="ultra">УЛЬТРА</button>
+            </div>
+          </div>
+          <div class="row">
+            <label>Масштаб разрешения <output id="out-scale"></output></label>
+            <input type="range" id="set-scale" min="50" max="150" step="5" />
+          </div>
+          <div class="row row-seg">
+            <label>Тени</label>
+            <div class="seg" id="seg-shadows">
+              <button data-val="0">ВЫКЛ</button>
+              <button data-val="1024">1024</button>
+              <button data-val="2048">2048</button>
+              <button data-val="4096">4096</button>
+            </div>
+          </div>
+          <div class="row">
+            <label>Свечение (Bloom) <output id="out-bloom"></output></label>
+            <input type="range" id="set-bloom" min="0" max="100" step="1" />
+          </div>
+          <div class="row">
+            <label>Плотность тумана <output id="out-fog"></output></label>
+            <input type="range" id="set-fog" min="0" max="100" step="1" />
+          </div>
+          <div class="row row-check">
+            <label>Сглаживание FXAA</label>
+            <button class="toggle" id="set-fxaa" role="switch"><span></span></button>
+          </div>
+          <div class="row row-check">
+            <label>Динамические отражения (env-map)</label>
+            <button class="toggle" id="set-env" role="switch"><span></span></button>
+          </div>
+          <div class="row">
+            <label>Поле зрения (FOV) <output id="out-fov"></output></label>
+            <input type="range" id="set-fov" min="60" max="110" step="1" />
+          </div>
+          <div class="row row-check">
+            <label>Показывать FPS</label>
+            <button class="toggle" id="set-fps" role="switch"><span></span></button>
+          </div>
+        </div>
+
+        <!-- GAME -->
+        <div class="tab-pane" data-pane="game">
+          <div class="row">
+            <label>Чувствительность мыши <output id="out-sens"></output></label>
+            <input type="range" id="set-sens" min="10" max="300" step="5" />
+          </div>
+          <div class="row row-check">
+            <label>Инверсия оси Y</label>
+            <button class="toggle" id="set-invy" role="switch"><span></span></button>
+          </div>
+          <div class="row row-check">
+            <label>Тряска камеры</label>
+            <button class="toggle" id="set-shake" role="switch"><span></span></button>
+          </div>
+          <div class="row row-check">
+            <label>Автоперезарядка</label>
+            <button class="toggle" id="set-autoreload" role="switch"><span></span></button>
+          </div>
+          <div class="row">
+            <label>Громкость <output id="out-vol"></output></label>
+            <input type="range" id="set-vol" min="0" max="100" step="1" />
+          </div>
+          <div class="row">
+            <label>Эффекты <output id="out-sfx"></output></label>
+            <input type="range" id="set-sfx" min="0" max="100" step="1" />
+          </div>
+          <div class="row">
+            <label>Атмосфера <output id="out-amb"></output></label>
+            <input type="range" id="set-amb" min="0" max="100" step="1" />
+          </div>
+        </div>
+
+        <!-- CONTROLS (read-only reference) -->
+        <div class="tab-pane" data-pane="controls">
+          <div class="keys">
+            <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>движение</span></div>
+            <div><kbd>SHIFT</kbd><span>бег</span></div>
+            <div><kbd>SPACE</kbd><span>прыжок</span></div>
+            <div><kbd>ЛКМ</kbd><span>огонь</span></div>
+            <div><kbd>R</kbd><span>перезарядка</span></div>
+            <div><kbd>F</kbd><span>фонарик</span></div>
+            <div><kbd>ESC</kbd><span>пауза / выход из захвата мыши</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-foot">
+        <button class="fbtn ghost" id="btn-settings-reset">СБРОС</button>
+        <button class="fbtn" id="btn-settings-back">НАЗАД</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== CONTROLS MODAL ==================== -->
+  <div id="screen-controls" class="screen">
+    <div class="panel slim">
+      <div class="panel-head"><h2>УПРАВЛЕНИЕ</h2></div>
+      <div class="panel-body">
+        <div class="keys big">
+          <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>движение</span></div>
+          <div><kbd>SHIFT</kbd><span>ускорение</span></div>
+          <div><kbd>SPACE</kbd><span>прыжок</span></div>
+          <div><kbd>ЛКМ</kbd><span>стрельба (автомат)</span></div>
+          <div><kbd>R</kbd><span>перезарядка магазина</span></div>
+          <div><kbd>F</kbd><span>фонарик</span></div>
+          <div><kbd>ESC</kbd><span>пауза</span></div>
+        </div>
+        <p class="hint">Целься в голову — попадание «в голову» мгновенно убивает. За каждую волну даётся боезапас и аптечка.</p>
+      </div>
+      <div class="panel-foot"><button class="fbtn" data-action="back-menu">НАЗАД</button></div>
+    </div>
+  </div>
+
+  <!-- ==================== CREDITS ==================== -->
+  <div id="screen-credits" class="screen">
+    <div class="panel slim">
+      <div class="panel-head"><h2>ОБ ИГРЕ</h2></div>
+      <div class="panel-body credits-body">
+        <p><b>DEAD SECTOR</b> — трёхмерный шутер про зомби на WebGL (three.js + Electron).</p>
+        <p><b>Модели (Sketchfab, CC&nbsp;BY&nbsp;4.0):</b><br/>
+           · «Zombie Hazmat» — <i>LxNazarov</i><br/>
+           · «FPS AK-74m animations» — <i>Cransh</i><br/>
+           Окружение, текстуры и звук — созданы процедурно.</p>
+        <p><b>Управление:</b> WASD, мышь, ЛКМ — огонь, R — перезарядка.</p>
+        <p class="hint">Спасибо, что играешь. Не дай им подойти.</p>
+      </div>
+      <div class="panel-foot"><button class="fbtn" data-action="back-menu">НАЗАД</button></div>
+    </div>
+  </div>
+
+  <!-- ==================== HUD ==================== -->
+  <div id="hud" class="hidden">
+    <div id="fps" class="hidden">60 FPS</div>
+
+    <div id="crosshair">
+      <span class="ch t"></span><span class="ch b"></span><span class="ch l"></span><span class="ch r"></span>
+      <span class="ch-dot"></span>
+      <span id="hitmarker"><i></i><i></i><i></i><i></i></span>
+    </div>
+
+    <div id="wave-banner" class="hidden">
+      <div class="wb-kicker">ПРИБЛИЖАЕТСЯ</div>
+      <div class="wb-title">ВОЛНА <span id="wb-num">1</span></div>
+    </div>
+    <div id="announce" class="hidden"></div>
+
+    <div class="hud-top">
+      <div class="hud-chip score"><span>СЧЁТ</span><b id="hud-score">0</b></div>
+      <div class="hud-chip wave"><span>ВОЛНА</span><b id="hud-wave">1</b></div>
+      <div class="hud-chip alive"><span>ВРАГИ</span><b id="hud-alive">0</b></div>
+    </div>
+
+    <div class="hud-bottom-left">
+      <div class="hp-label">ЗДОРОВЬЕ</div>
+      <div class="hp-bar"><div id="hp-fill"></div></div>
+      <div class="hp-num"><b id="hp-num">100</b></div>
+    </div>
+
+    <div class="hud-bottom-right">
+      <div class="ammo">
+        <b id="ammo-mag">30</b><span class="ammo-sep">/</span><span id="ammo-reserve">120</span>
+      </div>
+      <div class="ammo-label">7.62 × 39 · AK-74M</div>
+      <div id="reload-hint" class="hidden">ПЕРЕЗАРЯДКА…</div>
+    </div>
+
+    <div id="vignette-damage"></div>
+    <div id="vignette-low"></div>
+    <div id="flash-layer"></div>
+  </div>
+
+  <!-- ==================== PAUSE ==================== -->
+  <div id="screen-pause" class="screen">
+    <div class="panel slim pause-panel">
+      <div class="panel-head"><h2>ПАУЗА</h2></div>
+      <div class="panel-body pause-stats">
+        <div><span>Волна</span><b id="pause-wave">1</b></div>
+        <div><span>Счёт</span><b id="pause-score">0</b></div>
+        <div><span>Убито</span><b id="pause-kills">0</b></div>
+      </div>
+      <div class="panel-foot column">
+        <button class="fbtn primary" data-action="resume">ПРОДОЛЖИТЬ</button>
+        <button class="fbtn" data-action="settings">НАСТРОЙКИ</button>
+        <button class="fbtn danger" data-action="quit-to-menu">В ГЛАВНОЕ МЕНЮ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== GAME OVER ==================== -->
+  <div id="screen-gameover" class="screen">
+    <div class="panel slim go-panel">
+      <div class="panel-head"><h2 class="danger-text">ВЫ ПОГИБЛИ</h2></div>
+      <div class="panel-body go-stats">
+        <div><span>Счёт</span><b id="go-score">0</b></div>
+        <div><span>Волна</span><b id="go-wave">1</b></div>
+        <div><span>Убийств</span><b id="go-kills">0</b></div>
+        <div><span>Головных попаданий</span><b id="go-headshots">0</b></div>
+      </div>
+      <div class="panel-foot column">
+        <button class="fbtn primary" data-action="restart">ЕЩЁ РАЗ</button>
+        <button class="fbtn" data-action="quit-to-menu">В ГЛАВНОЕ МЕНЮ</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

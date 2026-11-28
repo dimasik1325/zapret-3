@@ -1,0 +1,67 @@
+name: Build Windows .exe
+
+on:
+  push:
+    branches: ['arena/5a6c116c-zapret-3']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build web app
+        shell: bash
+        working-directory: game
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: Stage clean app folder
+        shell: bash
+        working-directory: game
+        run: |
+          rm -rf stage ../release
+          mkdir -p stage
+          cp -r dist stage/dist
+          cp -r electron stage/electron
+          cp package.json stage/
+
+      - name: Package Electron (win32-x64)
+        shell: bash
+        working-directory: game
+        run: >
+          npx --yes @electron/packager@18 stage ZombieShooter
+          --platform=win32 --arch=x64 --out=../release --overwrite --asar
+          --app-version=1.0.0
+
+      - name: Create zip archive
+        shell: pwsh
+        working-directory: release
+        run: Compress-Archive -Path ZombieShooter-win32-x64 -DestinationPath ZombieShooter-win64-v1.0.zip -Force
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES='DEAD SECTOR — Zombie Shooter v1.0 для Windows.
+          Распакуй архив и запусти **ZombieShooter.exe**.
+          Управление: WASD — движение, ЛКМ — огонь, R — перезарядка, F — фонарик, ESC — пауза.
+          Модели: Sketchfab (CC BY 4.0) — LxNazarov, Cransh.'
+          if gh release view zombie-shooter-v1 >/dev/null 2>&1; then
+            gh release upload zombie-shooter-v1 ZombieShooter-win64-v1.0.zip --clobber
+          else
+            gh release create zombie-shooter-v1 ZombieShooter-win64-v1.0.zip \
+              --target "$GITHUB_SHA" \
+              --title "DEAD SECTOR v1.0 — Zombie Shooter (Windows)" \
+              --notes "$NOTES"
+          fi
