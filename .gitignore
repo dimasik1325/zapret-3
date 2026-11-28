@@ -1,0 +1,7 @@
+.venv/
+.cache/
+*.o
+*.res
+*.pdb
+*.obj
+__pycache__/
