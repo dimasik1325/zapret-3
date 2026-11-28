@@ -10,7 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 class BinaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.data = (ROOT / "release/LocalVPN.exe").read_bytes()
+        cls.data = (ROOT / "release/LocalVPN-SSTP.exe").read_bytes()
         cls.pe = struct.unpack_from("<I", cls.data, 0x3C)[0]
         cls.optional = cls.pe + 24
 
@@ -27,9 +27,17 @@ class BinaryTests(unittest.TestCase):
         flags = struct.unpack_from("<H", self.data, self.optional + 70)[0]
         self.assertEqual(flags & 0x160, 0x160)
 
-    def test_administrator_manifest(self):
-        self.assertIn(b'level="requireAdministrator"', self.data)
+    def test_no_elevation_manifest(self):
+        self.assertIn(b'level="asInvoker"', self.data)
         self.assertIn(b"Microsoft.Windows.Common-Controls", self.data)
+
+    def test_native_ras_no_external_engine(self):
+        self.assertIn(b"RASAPI32.dll", self.data)
+        for function in (b"RasDialW", b"RasHangUpW", b"RasSetEntryPropertiesW", b"RasGetConnectStatusW"):
+            self.assertIn(function, self.data)
+        for engine in ("openvpn", "wintun", "wireguard", "CreateProcessW"):
+            self.assertNotIn(engine.lower().encode(), self.data.lower())
+            self.assertNotIn(engine.lower().encode("utf-16le"), self.data.lower())
 
     def test_sha256(self):
         expected = (ROOT / "release/SHA256SUMS.txt").read_text().split()[0]

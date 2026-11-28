@@ -11,62 +11,106 @@
 #include <commctrl.h>
 #include <winhttp.h>
 #include <shellapi.h>
-#include <shlobj.h>
 #include <sddl.h>
 #include <bcrypt.h>
+#include <ras.h>
+#include <raserror.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include "catalog.h"
-
-#define APP_NAME L"LocalVPN"
+/* Values from the Windows SDK Ras.h; Zig 0.13 ships older declarations. */
+#ifndef VS_SstpOnly
+#define VS_SstpOnly 5
+#endif
+#ifndef RASNP_Ipv6
+#define RASNP_Ipv6 0x00000008
+#endif
+#ifndef RASEO2_IPv6RemoteDefaultGateway
+#define RASEO2_IPv6RemoteDefaultGateway 0x00002000
+#endif
+#define APP_NAME L"LocalVPN SSTP"
+#define ENTRY_NAME L"LocalVPN-SSTP"
 #define WM_LOADED (WM_APP + 1)
 #define WM_PROBED (WM_APP + 2)
+#define WM_RAS_EVENT (WM_APP + 3)
 #define ID_REFRESH 101
 #define ID_COUNTRY 102
 #define ID_LIST 103
 #define ID_PROBE 104
 #define ID_CONNECT 105
 #define ID_STOP 106
-#define ID_INSTALL 107
+#define ID_HELP 107
 #define ID_SITE 108
 #define ID_LOG 109
 #define ID_FIND 110
+#define ID_HOST 111
+#define ID_USER 112
+#define ID_PASS 113
 static HWND window, title, subtitle, country, list, statusText, notes, logBox;
-static HWND refreshBtn, probeBtn, connectBtn, stopBtn, installBtn, siteBtn,
-    logLabel, findBtn;
+static HWND refreshBtn, probeBtn, connectBtn, stopBtn, helpBtn, siteBtn,
+    findBtn;
+static HWND hostLabel, hostEdit, userLabel, userEdit, passLabel, passEdit,
+    logLabel;
 static HFONT font, heading;
 static Catalog catalog;
-static int busy, connected, stopping, closeAfter, logVisible;
-static HANDLE process, exitEvent, job;
+static int busy, connected, stopping, closeAfter, hadError, slowStopWarned;
+static HRASCONN ras;
 static ULONGLONG started, stopStarted;
-static wchar_t workDir[MAX_PATH], configPath[MAX_PATH], logPath[MAX_PATH];
-static char logData[65537];
-
+static wchar_t workDir[MAX_PATH], phonebook[MAX_PATH], lastFailure[720];
 typedef struct {
   Catalog *cat;
   wchar_t error[256];
 } LoadResult;
 typedef struct {
   char ip[16];
-  unsigned short port;
-  int row;
-  int ms;
+  int row, ms;
 } Probe;
+typedef struct {
+  HRASCONN conn;
+  RASCONNSTATE state;
+  DWORD error;
+} RasEvent;
 static void wide(const char *s, wchar_t *out, int cap) {
   if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap))
     lstrcpynW(out, L"?", cap);
 }
 static void status(const wchar_t *text) { SetWindowTextW(statusText, text); }
+static void log_line(const wchar_t *text) {
+  if (GetWindowTextLengthW(logBox) > 30000)
+    SetWindowTextW(logBox, L"[Старые сообщения удалены]\r\n");
+  SendMessageW(logBox, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+  SendMessageW(logBox, EM_REPLACESEL, FALSE, (LPARAM)text);
+  SendMessageW(logBox, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
+  SendMessageW(logBox, EM_SCROLLCARET, 0, 0);
+}
+static void failure(const wchar_t *text) {
+  lstrcpynW(lastFailure, text, 720);
+  hadError = 1;
+  status(text);
+  log_line(text);
+}
+static void ras_error(DWORD code) {
+  wchar_t detail[512] = L"", message[720];
+  if (RasGetErrorStringW(code, detail, 512) != ERROR_SUCCESS)
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                   NULL, code, 0, detail, 512, NULL);
+  swprintf(message, 720, L"Ошибка Windows RAS %lu (0x%08lX): %ls", code, code,
+           *detail ? detail : L"описание недоступно");
+  failure(message);
+}
 static void controls(void) {
-  int idle = !process && !busy;
+  int idle = !ras && !busy;
   EnableWindow(refreshBtn, idle);
   EnableWindow(country, idle);
   EnableWindow(list, idle);
   EnableWindow(probeBtn, idle && catalog.count);
   EnableWindow(findBtn, idle && catalog.count);
-  EnableWindow(connectBtn, idle && catalog.count);
-  EnableWindow(stopBtn, process && !stopping);
+  EnableWindow(connectBtn, idle);
+  EnableWindow(stopBtn, ras && !stopping);
+  EnableWindow(hostEdit, idle);
+  EnableWindow(userEdit, idle);
+  EnableWindow(passEdit, idle);
 }
 static int selected(void) {
   int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
@@ -76,6 +120,14 @@ static int selected(void) {
   item.mask = LVIF_PARAM;
   item.iItem = row;
   return ListView_GetItem(list, &item) ? (int)item.lParam : -1;
+}
+static void select_host(void) {
+  int idx = selected();
+  if (idx < 0)
+    return;
+  wchar_t host[128];
+  wide(catalog.servers[idx].host, host, 128);
+  SetWindowTextW(hostEdit, host);
 }
 static void fill_list(void) {
   wchar_t filter[128];
@@ -94,24 +146,20 @@ static void fill_list(void) {
     item.pszText = c;
     item.lParam = (LPARAM)i;
     int row = ListView_InsertItem(list, &item);
-    wide(s->ip, tmp, 128);
+    wide(s->host, tmp, 128);
     ListView_SetItemText(list, row, 1, tmp);
-    swprintf(tmp, 128, L"%.1f", s->speed / 1000000.0);
+    wide(s->ip, tmp, 128);
     ListView_SetItemText(list, row, 2, tmp);
-    swprintf(tmp, 128, L"%lu", s->sessions);
+    swprintf(tmp, 128, L"%.1f", s->speed / 1000000.0);
     ListView_SetItemText(list, row, 3, tmp);
-    if (s->ping)
-      swprintf(tmp, 128, L"%lu мс*", s->ping);
-    else
-      lstrcpyW(tmp, L"—");
-    ListView_SetItemText(list, row, 4, tmp);
-    ListView_SetItemText(list, row, 5, L"Не проверен");
+    ListView_SetItemText(list, row, 4, L"SSTP не подтверждён");
   }
   if (ListView_GetItemCount(list))
     ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED,
                           LVIS_SELECTED | LVIS_FOCUSED);
   SendMessageW(list, WM_SETREDRAW, TRUE, 0);
   InvalidateRect(list, NULL, TRUE);
+  select_host();
 }
 static int by_score(const void *a, const void *b) {
   const Server *x = a, *y = b;
@@ -130,7 +178,7 @@ static DWORD WINAPI load_worker(void *arg) {
   size_t len = 0;
   if (!r->cat)
     goto done;
-  session = WinHttpOpen(L"LocalVPN/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+  session = WinHttpOpen(L"LocalVPN-SSTP/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session)
     goto done;
@@ -213,34 +261,35 @@ static void refresh(void) {
 static void tcp_probe(Probe *p) {
   p->ms = -1;
   SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (sock != INVALID_SOCKET) {
-    u_long mode = 1;
-    ioctlsocket(sock, FIONBIO, &mode);
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(p->port);
-    InetPtonA(AF_INET, p->ip, &addr.sin_addr);
-    ULONGLONG before = GetTickCount64();
-    int result = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
-    if (!result)
-      p->ms = 0;
-    else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-      fd_set writeSet, errors;
-      FD_ZERO(&writeSet);
-      FD_ZERO(&errors);
-      FD_SET(sock, &writeSet);
-      FD_SET(sock, &errors);
-      struct timeval timeout = {4, 0};
-      if (select(0, NULL, &writeSet, &errors, &timeout) > 0 &&
-          FD_ISSET(sock, &writeSet)) {
-        int error = 0, n = sizeof(error);
-        if (!getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&error, &n) &&
-            !error)
-          p->ms = (int)(GetTickCount64() - before);
-      }
-    }
+  if (sock == INVALID_SOCKET)
+    return;
+  u_long mode = 1;
+  ioctlsocket(sock, FIONBIO, &mode);
+  struct sockaddr_in addr = {0};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(443);
+  if (InetPtonA(AF_INET, p->ip, &addr.sin_addr) != 1) {
     closesocket(sock);
+    return;
   }
+  ULONGLONG before = GetTickCount64();
+  if (!connect(sock, (struct sockaddr *)&addr, sizeof(addr)))
+    p->ms = 0;
+  else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+    fd_set writes, errors;
+    FD_ZERO(&writes);
+    FD_ZERO(&errors);
+    FD_SET(sock, &writes);
+    FD_SET(sock, &errors);
+    struct timeval timeout = {4, 0};
+    if (select(0, NULL, &writes, &errors, &timeout) > 0 &&
+        FD_ISSET(sock, &writes)) {
+      int error = 0, n = sizeof(error);
+      if (!getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&error, &n) && !error)
+        p->ms = (int)(GetTickCount64() - before);
+    }
+  }
+  closesocket(sock);
 }
 static DWORD WINAPI probe_worker(void *arg) {
   Probe *p = arg;
@@ -273,6 +322,30 @@ static DWORD WINAPI scan_worker(void *arg) {
     free(result);
   return 0;
 }
+static void probe(void) {
+  int idx = selected();
+  if (idx < 0) {
+    status(L"Выберите кандидата в таблице.");
+    return;
+  }
+  Probe *p = calloc(1, sizeof(*p));
+  if (!p)
+    return;
+  strcpy(p->ip, catalog.servers[idx].ip);
+  p->row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+  busy = 1;
+  controls();
+  status(L"Проверяем TCP 443 по IP из каталога, не SSTP и не VPN…");
+  HANDLE t = CreateThread(NULL, 0, probe_worker, p, 0, NULL);
+  if (t)
+    CloseHandle(t);
+  else {
+    free(p);
+    busy = 0;
+    controls();
+    status(L"Не удалось начать проверку.");
+  }
+}
 static void find_server(void) {
   Scan *scan = calloc(1, sizeof(*scan));
   if (!scan)
@@ -284,26 +357,19 @@ static void find_server(void) {
     item.iItem = row;
     if (!ListView_GetItem(list, &item))
       continue;
-    Server *s = &catalog.servers[item.lParam];
-    Probe *p = &scan->probes[scan->count];
-    char safe[MAX_PROFILE];
-    if (!profile_sanitize(s->profile, s->ip, safe, sizeof(safe)))
-      continue;
-    strcpy(p->ip, s->ip);
+    Probe *p = &scan->probes[scan->count++];
     p->row = row;
-    if (profile_endpoint(s->profile, s->ip, &p->port))
-      scan->count++;
+    strcpy(p->ip, catalog.servers[item.lParam].ip);
   }
   if (!scan->count) {
     free(scan);
-    status(L"В выбранной стране нет совместимых профилей. Выберите другую "
-           L"страну.");
+    status(L"В выбранной стране нет кандидатов.");
     return;
   }
   busy = 1;
   controls();
-  status(L"Поиск доступного TCP-сервера в выбранной стране: до 12 кандидатов, "
-         L"до 48 секунд…");
+  status(L"Поиск TCP 443: до 12 кандидатов / 48 секунд. Поддержка SSTP пока "
+         L"неизвестна.");
   HANDLE t = CreateThread(NULL, 0, scan_worker, scan, 0, NULL);
   if (t)
     CloseHandle(t);
@@ -314,314 +380,305 @@ static void find_server(void) {
     status(L"Не удалось начать поиск.");
   }
 }
-static void probe(void) {
-  int idx = selected();
-  if (idx < 0) {
-    status(L"Выберите сервер в таблице.");
-    return;
-  }
-  Probe *p = calloc(1, sizeof(*p));
-  if (!p)
-    return;
-  strcpy(p->ip, catalog.servers[idx].ip);
-  p->row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
-  if (!profile_endpoint(catalog.servers[idx].profile, p->ip, &p->port)) {
-    free(p);
-    return;
-  }
-  busy = 1;
-  controls();
-  status(L"Проверка TCP-порта выбранного сервера (до 4 секунд)…");
-  HANDLE t = CreateThread(NULL, 0, probe_worker, p, 0, NULL);
-  if (t)
-    CloseHandle(t);
-  else {
-    free(p);
-    busy = 0;
-    controls();
-    status(L"Не удалось начать проверку.");
-  }
-}
-static void read_log(void) {
-  logData[0] = 0;
-  HANDLE f = CreateFileW(logPath, GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         NULL, OPEN_EXISTING, 0, NULL);
-  if (f == INVALID_HANDLE_VALUE)
-    return;
-  LARGE_INTEGER len;
-  DWORD got = 0;
-  if (GetFileSizeEx(f, &len) && len.QuadPart > 65536) {
-    LARGE_INTEGER off;
-    off.QuadPart = len.QuadPart - 65536;
-    SetFilePointerEx(f, off, NULL, FILE_BEGIN);
-  }
-  ReadFile(f, logData, 65536, &got, NULL);
-  logData[got] = 0;
-  CloseHandle(f);
-  wchar_t *text = malloc((got + 1) * sizeof(wchar_t));
-  if (text) {
-    wide(logData, text, (int)got + 1);
-    SetWindowTextW(logBox, text);
-    free(text);
-  }
-}
-static void cleanup(void) {
-  if (process) {
-    CloseHandle(process);
-    process = NULL;
-  }
-  if (job) {
-    CloseHandle(job);
-    job = NULL;
-  }
-  if (exitEvent) {
-    CloseHandle(exitEvent);
-    exitEvent = NULL;
-  }
-  if (*configPath)
-    DeleteFileW(configPath);
-  if (*logPath)
-    DeleteFileW(logPath);
-  if (*workDir)
-    RemoveDirectoryW(workDir);
-  *workDir = *configPath = *logPath = 0;
-  connected = stopping = 0;
-  controls();
-}
 static int private_dir(void) {
   wchar_t temp[MAX_PATH];
   unsigned char random[12];
-  if (!GetTempPathW(MAX_PATH, temp) || wcslen(temp) > MAX_PATH - 80 ||
+  DWORD n = GetTempPathW(MAX_PATH, temp);
+  if (!n || n >= MAX_PATH - 80 ||
       BCryptGenRandom(NULL, random, sizeof(random),
                       BCRYPT_USE_SYSTEM_PREFERRED_RNG))
     return 0;
   wchar_t suffix[32];
   for (int i = 0; i < 12; i++)
     swprintf(suffix + i * 2, 3, L"%02x", random[i]);
-  swprintf(workDir, MAX_PATH, L"%lsLocalVPN-%ls", temp, suffix);
+  HANDLE token = NULL;
+  DWORD needed = 0;
+  TOKEN_USER *user = NULL;
+  LPWSTR sid = NULL;
   PSECURITY_DESCRIPTOR sd = NULL;
+  int ok = 0;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    return 0;
+  GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+  if (!needed)
+    goto done;
+  user = malloc(needed);
+  if (!user || !GetTokenInformation(token, TokenUser, user, needed, &needed) ||
+      !ConvertSidToStringSidW(user->User.Sid, &sid))
+    goto done;
+  wchar_t acl[512];
+  swprintf(acl, 512, L"D:P(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)", sid);
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, NULL))
-    return 0;
+          acl, SDDL_REVISION_1, &sd, NULL))
+    goto done;
+  swprintf(workDir, MAX_PATH, L"%lsLocalVPN-SSTP-%ls", temp, suffix);
   SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
-  BOOL ok = CreateDirectoryW(workDir, &sa);
-  LocalFree(sd);
-  if (!ok) {
+  if (!CreateDirectoryW(workDir, &sa)) {
     *workDir = 0;
-    return 0;
+    goto done;
   }
-  swprintf(configPath, MAX_PATH, L"%ls\\connection.ovpn", workDir);
-  swprintf(logPath, MAX_PATH, L"%ls\\connection.log", workDir);
-  return 1;
+  swprintf(phonebook, MAX_PATH, L"%ls\\connection.pbk", workDir);
+  ok = 1;
+done:
+  if (sd)
+    LocalFree(sd);
+  if (sid)
+    LocalFree(sid);
+  free(user);
+  CloseHandle(token);
+  return ok;
 }
-static int find_openvpn(wchar_t *path) {
-  wchar_t base[MAX_PATH];
-  if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAM_FILES, NULL,
-                                 SHGFP_TYPE_CURRENT, base))) {
-    swprintf(path, MAX_PATH, L"%ls\\OpenVPN\\bin\\openvpn.exe", base);
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
-      return 1;
+static void cleanup(void) {
+  ras = NULL;
+  connected = stopping = 0;
+  if (*phonebook) {
+    RasDeleteEntryW(phonebook, ENTRY_NAME);
+    DeleteFileW(phonebook);
+    wchar_t backup[MAX_PATH];
+    swprintf(backup, MAX_PATH, L"%ls.bak", phonebook);
+    DeleteFileW(backup);
   }
-  return 0;
+  if (*workDir && !RemoveDirectoryW(workDir))
+    log_line(L"Не удалось удалить временную папку. После закрытия приложения "
+             L"её можно удалить вручную из %TEMP%\\LocalVPN-SSTP-*.");
+  *workDir = *phonebook = 0;
+  controls();
 }
-static void connect_vpn(void) {
-  int idx = selected();
-  if (idx < 0) {
-    status(L"Сначала выберите сервер.");
+static void WINAPI ras_callback(HRASCONN conn, UINT message, RASCONNSTATE state,
+                                DWORD error, DWORD extended) {
+  (void)message;
+  (void)extended;
+  RasEvent *e = malloc(sizeof(*e));
+  if (!e)
+    return;
+  e->conn = conn;
+  e->state = state;
+  e->error = error;
+  if (!PostMessageW(window, WM_RAS_EVENT, 0, (LPARAM)e))
+    free(e);
+}
+static DWORD sstp_device(wchar_t *name) {
+  DWORD bytes = 0, count = 0;
+  DWORD err = RasEnumDevicesW(NULL, &bytes, &count);
+  if (err != ERROR_BUFFER_TOO_SMALL && err != ERROR_SUCCESS)
+    return err;
+  if (!bytes)
+    return ERROR_DEVICE_DOES_NOT_EXIST;
+  RASDEVINFOW *devices = calloc(1, bytes);
+  if (!devices)
+    return ERROR_NOT_ENOUGH_MEMORY;
+  devices[0].dwSize = sizeof(*devices);
+  err = RasEnumDevicesW(devices, &bytes, &count);
+  if (!err) {
+    err = ERROR_DEVICE_DOES_NOT_EXIST;
+    for (DWORD i = 0; i < count; i++)
+      if (!wcscmp(devices[i].szDeviceType, RASDT_Vpn) &&
+          wcsstr(devices[i].szDeviceName, L"SSTP")) {
+        lstrcpynW(name, devices[i].szDeviceName, RAS_MaxDeviceName + 1);
+        err = ERROR_SUCCESS;
+        break;
+      }
+  }
+  free(devices);
+  return err;
+}
+static void disconnect_vpn(void) {
+  if (!ras || stopping)
+    return;
+  stopping = 1;
+  stopStarted = GetTickCount64();
+  slowStopWarned = 0;
+  DWORD error = RasHangUpW(ras);
+  if (error == ERROR_INVALID_HANDLE) {
+    cleanup();
+    status(hadError ? lastFailure : L"SSTP отключён.");
+    if (closeAfter)
+      DestroyWindow(window);
     return;
   }
-  wchar_t exe[MAX_PATH];
-  if (!find_openvpn(exe)) {
-    MessageBoxW(window,
-                L"Установите официальный OpenVPN Community 2.6 или новее (x64) "
-                L"с драйвером Wintun / TAP. Затем вернитесь сюда. Приложение "
-                L"не скачивает и не запускает установщики автоматически.",
-                APP_NAME, MB_ICONINFORMATION);
-    ShellExecuteW(window, L"open", L"https://openvpn.net/community-downloads/",
-                  NULL, NULL, SW_SHOWNORMAL);
+  if (error)
+    ras_error(error);
+  else {
+    status(L"Отключение SSTP средствами Windows…");
+    log_line(L"Запрошен RasHangUp только собственного соединения.");
+  }
+  controls();
+}
+static void connect_vpn(void) {
+  wchar_t host[128];
+  char ascii[128];
+  GetWindowTextW(hostEdit, host, 128);
+  for (size_t i = 0; i <= wcslen(host); i++) {
+    if (host[i] > 127) {
+      status(L"Введите ASCII DNS-имя SSTP-сервера, не URL и не IP.");
+      return;
+    }
+    ascii[i] = (char)host[i];
+  }
+  if (!valid_sstp_host(ascii)) {
+    status(L"Нужно DNS-имя сервера без https://, порта и пути. IP не подходит "
+           L"для проверки сертификата.");
+    return;
+  }
+  if (!GetWindowTextLengthW(userEdit) || !GetWindowTextLengthW(passEdit)) {
+    status(L"Введите имя пользователя и пароль. Для публичных VPN Gate обычно "
+           L"vpn / vpn.");
     return;
   }
   static int consent = 0;
   if (!consent) {
     if (MessageBoxW(
             window,
-            L"VPN Gate — публичные серверы добровольцев, а не доверенный "
-            L"платный VPN. Операторы могут вести журналы и видеть "
-            L"незашифрованный трафик. Используйте HTTPS.\n\nЗдесь нет kill "
-            L"switch: при обрыве интернет может пойти напрямую. Защита IPv6 "
-            L"включается через OpenVPN; при отсутствии поддержки подключение "
-            L"может завершиться ошибкой.\n\nПодключиться?",
-            L"Перед подключением", MB_YESNO | MB_ICONWARNING) != IDYES)
+            L"Подключение: встроенный SSTP Windows, без сторонних "
+            L"VPN-программ.\n\nVPN Gate — публичные серверы добровольцев. Они "
+            L"могут вести журналы и видеть незашифрованный трафик. Используйте "
+            L"HTTPS.\n\nКаталог не подтверждает SSTP. TCP 443 может отвечать, "
+            L"а VPN — нет. Kill switch отсутствует: при обрыве и через "
+            L"IPv6/DNS возможен прямой трафик.\n\nРазрешить подключение?",
+            APP_NAME, MB_YESNO | MB_ICONWARNING) != IDYES)
       return;
     consent = 1;
   }
-  char *safe = malloc(MAX_PROFILE);
-  if (!safe)
-    return;
-  if (!profile_sanitize(catalog.servers[idx].profile, catalog.servers[idx].ip,
-                        safe, MAX_PROFILE)) {
-    free(safe);
-    status(L"Профиль отклонён: неподдерживаемые или небезопасные параметры. "
-           L"Выберите другой сервер.");
+  hadError = 0;
+  lastFailure[0] = 0;
+  wchar_t device[RAS_MaxDeviceName + 1];
+  DWORD error = sstp_device(device);
+  if (error) {
+    ras_error(error);
+    log_line(L"Не найден системный WAN Miniport (SSTP). Проверьте штатные "
+             L"компоненты/службы VPN Windows; сторонний клиент не нужен.");
     return;
   }
   if (!private_dir()) {
-    free(safe);
-    status(L"Не удалось создать защищённую папку конфигурации.");
+    status(L"Не удалось создать приватную временную телефонную книгу.");
     return;
   }
-  HANDLE f = CreateFileW(configPath, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                         FILE_ATTRIBUTE_NORMAL, NULL);
-  DWORD wrote = 0;
-  DWORD length = (DWORD)strlen(safe);
-  BOOL ok = f != INVALID_HANDLE_VALUE &&
-            WriteFile(f, safe, length, &wrote, NULL) && wrote == length;
-  if (f != INVALID_HANDLE_VALUE)
-    CloseHandle(f);
-  SecureZeroMemory(safe, MAX_PROFILE);
-  free(safe);
-  if (!ok) {
+  RASENTRYW entry = {0};
+  entry.dwSize = sizeof(entry);
+  entry.dwType = RASET_Vpn;
+  entry.dwVpnStrategy = VS_SstpOnly;
+  entry.dwfOptions = RASEO_RemoteDefaultGateway | RASEO_RequireMsCHAP2 |
+                     RASEO_RequireDataEncryption;
+  entry.dwfOptions2 = RASEO2_DontUseRasCredentials | RASEO2_DisableNbtOverIP |
+                      RASEO2_IPv6RemoteDefaultGateway;
+  entry.dwfNetProtocols = RASNP_Ip | RASNP_Ipv6;
+  entry.dwFramingProtocol = RASFP_Ppp;
+  entry.dwEncryptionType = ET_Require;
+  entry.dwRedialCount = 0;
+  entry.dwRedialPause = 0;
+  lstrcpynW(entry.szDeviceType, RASDT_Vpn, RAS_MaxDeviceType + 1);
+  lstrcpynW(entry.szDeviceName, device, RAS_MaxDeviceName + 1);
+  lstrcpynW(entry.szLocalPhoneNumber, host, RAS_MaxPhoneNumber + 1);
+  error = RasSetEntryPropertiesW(phonebook, ENTRY_NAME, &entry, sizeof(entry),
+                                 NULL, 0);
+  if (error) {
+    ras_error(error);
     cleanup();
-    status(L"Не удалось сохранить профиль.");
     return;
   }
-  wchar_t eventName[96];
-  swprintf(eventName, 96, L"Local\\LocalVPN-%lu-%llu", GetCurrentProcessId(),
-           GetTickCount64());
-  exitEvent = CreateEventW(NULL, TRUE, FALSE, eventName);
-  job = CreateJobObjectW(NULL, NULL);
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
-  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (!exitEvent || !job ||
-      !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
-                               sizeof(limits))) {
-    cleanup();
-    status(L"Не удалось подготовить безопасный запуск OpenVPN.");
-    return;
-  }
-  wchar_t cmd[4096];
-  swprintf(cmd, 4096,
-           L"\"%ls\" --config \"%ls\" --log \"%ls\" --service %ls 0 "
-           L"--auth-retry none --auth-nocache --connect-timeout 12 "
-           L"--connect-retry-max 1 --script-security 1 --allow-compression no "
-           L"--data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC:AES-256-CBC "
-           L"--data-ciphers-fallback AES-128-CBC --redirect-gateway def1 ipv6 "
-           L"--remote-cert-tls server --ifconfig-ipv6 fd15:53b6:dead::2/64 "
-           L"fd15:53b6:dead::1 "
-           L"--block-ipv6 --block-outside-dns --pull-filter ignore route-ipv6 "
-           L"--pull-filter ignore ifconfig-ipv6 --pull-filter ignore "
-           L"redirect-gateway --pull-filter ignore dhcp-option --dhcp-option "
-           L"DNS 1.1.1.1 --dhcp-option DNS 9.9.9.9 --windows-driver wintun",
-           exe, configPath, logPath, eventName);
-  STARTUPINFOW si = {0};
-  si.cb = sizeof(si);
-  PROCESS_INFORMATION pi = {0};
-  if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE,
-                      CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, workDir, &si,
-                      &pi)) {
-    cleanup();
-    status(L"Не удалось запустить OpenVPN. Проверьте установку и права "
-           L"администратора.");
-    return;
-  }
-  if (!AssignProcessToJobObject(job, pi.hProcess)) {
-    TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    cleanup();
-    status(L"Не удалось изолировать процесс OpenVPN.");
-    return;
-  }
-  process = pi.hProcess;
-  if (ResumeThread(pi.hThread) == (DWORD)-1) {
-    TerminateProcess(process, 1);
-    CloseHandle(pi.hThread);
-    cleanup();
-    status(L"Ошибка запуска OpenVPN.");
-    return;
-  }
-  CloseHandle(pi.hThread);
+  RASDIALPARAMSW params = {0};
+  params.dwSize = sizeof(params);
+  lstrcpyW(params.szEntryName, ENTRY_NAME);
+  GetWindowTextW(userEdit, params.szUserName, UNLEN + 1);
+  GetWindowTextW(passEdit, params.szPassword, PWLEN + 1);
+  log_line(L"Начат SSTP: Windows RAS, только SSTP; автоматического отката на "
+           L"PPTP/L2TP нет.");
+  log_line(host);
+  error = RasDialW(NULL, phonebook, &params, 1, (LPVOID)ras_callback, &ras);
+  SecureZeroMemory(&params, sizeof(params));
+  SetWindowTextW(passEdit, L"");
   started = GetTickCount64();
   connected = stopping = 0;
-  SetWindowTextW(logBox, L"");
-  status(
-      L"Подключение… ожидаем подтверждение туннеля от OpenVPN (до 60 секунд).");
-  controls();
-}
-static void disconnect_vpn(void) {
-  if (!process || stopping)
+  if (error) {
+    ras_error(error);
+    if (ras)
+      disconnect_vpn();
+    else
+      cleanup();
     return;
-  stopping = 1;
-  stopStarted = GetTickCount64();
-  SetEvent(exitEvent);
-  status(L"Отключение… OpenVPN восстанавливает маршруты и DNS.");
+  }
+  if (!ras) {
+    cleanup();
+    status(L"Windows не вернул дескриптор VPN-соединения.");
+    return;
+  }
+  status(L"Windows устанавливает SSTP-туннель… до 60 секунд.");
   controls();
 }
-static char *last_message(char *text, const char *message) {
-  char *last = NULL, *p = text;
-  while ((p = strstr(p, message)) != NULL) {
-    last = p;
-    p++;
+static void handle_ras_state(RASCONNSTATE state, DWORD error) {
+  /* Normal hang-up callbacks may carry a user-disconnect error. Preserve the
+     original failure (if any) rather than turning a requested stop into one. */
+  if (stopping)
+    return;
+  if (error) {
+    if (!hadError)
+      ras_error(error);
+    if (!stopping)
+      disconnect_vpn();
+    return;
   }
-  return last;
+  if (state == RASCS_Connected) {
+    if (!connected) {
+      connected = 1;
+      log_line(L"RASCS_Connected: Windows подтвердил SSTP-соединение.");
+      status(L"SSTP подключён: подтверждено Windows. Проверьте сайты, внешний "
+             L"IP и IPv6/DNS отдельно.");
+    }
+  } else if (state == RASCS_Disconnected) {
+    if (!hadError) {
+      failure(L"SSTP-соединение прервано. Возможен прямой трафик — kill switch "
+              L"отсутствует.");
+      log_line(L"Windows сообщил RASCS_Disconnected.");
+    }
+    disconnect_vpn();
+  } else {
+    if (connected) {
+      connected = 0;
+      started = GetTickCount64();
+      status(
+          L"Соединение SSTP потеряло готовность; проверяем состояние Windows.");
+    }
+  }
 }
 static void tick(void) {
-  if (!process)
+  if (!ras)
     return;
-  read_log();
-  if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
-    DWORD code = 0;
-    GetExitCodeProcess(process, &code);
-    int stopped = stopping;
+  RASCONNSTATUSW cs = {0};
+  cs.dwSize = sizeof(cs);
+  DWORD error = RasGetConnectStatusW(ras, &cs);
+  if (error == ERROR_INVALID_HANDLE) {
+    int failed = hadError, wasStopping = stopping;
     cleanup();
-    if (stopped)
-      status(L"Отключено. VPN-туннель закрыт.");
-    else {
-      status(L"Туннель завершён или сервер отказал. Откройте журнал и "
-             L"попробуйте другой сервер.");
-      ShowWindow(logBox, SW_SHOW);
-      ShowWindow(logLabel, SW_SHOW);
-      logVisible = 1;
-    }
+    log_line(L"Дескриптор закрыт Windows. Выполнена попытка очистки временной "
+             L"телефонной книги.");
+    if (failed)
+      status(lastFailure);
+    else
+      status(wasStopping ? L"SSTP отключён."
+                         : L"SSTP завершён. Выберите другой сервер.");
     if (closeAfter)
       DestroyWindow(window);
     return;
   }
-  char *ready = last_message(logData, "Initialization Sequence Completed");
-  char *restart = last_message(logData, "SIGUSR1[");
-  if (!stopping && connected && restart && (!ready || restart > ready)) {
-    connected = 0;
-    started = GetTickCount64();
-    status(L"Связь с VPN потеряна. OpenVPN переподключается; без kill switch "
-           L"возможен прямой трафик.");
-  }
-  if (!stopping && !connected && ready && (!restart || ready > restart)) {
-    char end = ready[strlen("Initialization Sequence Completed")];
-    if (end == '\r' || end == '\n' || end == 0) {
-      connected = 1;
-      status(L"VPN подключён: OpenVPN подтвердил создание туннеля. Доступ к "
-             L"сайтам проверьте в браузере.");
-    } else {
+  if (error) {
+    if (!hadError)
+      ras_error(error);
+    if (!stopping)
       disconnect_vpn();
-      status(L"OpenVPN создал туннель с ошибками. Отключаемся: проверьте "
-             L"журнал и выберите другой сервер.");
-    }
-  }
-  if (!stopping && !connected && GetTickCount64() - started > 60000) {
+  } else
+    handle_ras_state(cs.rasconnstate, cs.dwError);
+  if (ras && !stopping && !connected && GetTickCount64() - started > 60000) {
+    failure(L"SSTP не установлен за 60 секунд. Попробуйте другой сервер; "
+            L"подробности — в журнале.");
     disconnect_vpn();
-    status(L"За 60 секунд туннель не установлен. Отключаемся; затем выберите "
-           L"другой сервер.");
   }
-  if (stopping && GetTickCount64() - stopStarted > 15000) {
-    TerminateJobObject(job, 1);
-    WaitForSingleObject(process, 2000);
-    read_log();
-    cleanup();
-    status(L"OpenVPN не ответил: процесс остановлен принудительно. Проверьте "
-           L"маршруты/DNS; при проблемах перезагрузите ПК.");
-    if (closeAfter)
-      DestroyWindow(window);
+  if (ras && stopping && !slowStopWarned &&
+      GetTickCount64() - stopStarted > 15000) {
+    slowStopWarned = 1;
+    status(L"Windows ещё завершает SSTP. Ожидаем закрытия дескриптора; чужие "
+           L"VPN и службы не трогаем.");
+    log_line(L"Завершение занимает больше 15 секунд. При зависании проверьте "
+             L"системные сетевые подключения.");
   }
 }
 static HWND control(const wchar_t *cls, const wchar_t *text, DWORD style,
@@ -641,20 +698,26 @@ static void layout(void) {
   MoveWindow(country, 24, 92, 250, 350, TRUE);
   MoveWindow(refreshBtn, 286, 90, 172, 32, TRUE);
   MoveWindow(probeBtn, 470, 90, 176, 32, TRUE);
-  MoveWindow(installBtn, w - 226, 90, 202, 32, TRUE);
-  int listH = h - 358;
+  MoveWindow(helpBtn, w - 226, 90, 202, 32, TRUE);
+  int listH = h - 454;
   if (listH < 100)
     listH = 100;
   MoveWindow(list, 24, 136, w - 48, listH, TRUE);
   int y = 136 + listH + 12;
-  MoveWindow(connectBtn, 24, y, 172, 38, TRUE);
-  MoveWindow(stopBtn, 208, y, 150, 38, TRUE);
-  MoveWindow(findBtn, 370, y, 188, 38, TRUE);
-  MoveWindow(siteBtn, 570, y, 200, 38, TRUE);
-  MoveWindow(statusText, 24, y + 48, w - 48, 42, TRUE);
-  MoveWindow(notes, 24, y + 94, w - 48, 42, TRUE);
-  MoveWindow(logLabel, 24, y + 141, w - 48, 20, TRUE);
-  MoveWindow(logBox, 24, y + 163, w - 48, 45, TRUE);
+  MoveWindow(hostLabel, 24, y, w - 48, 20, TRUE);
+  MoveWindow(hostEdit, 24, y + 22, w - 48, 28, TRUE);
+  MoveWindow(userLabel, 24, y + 58, 90, 24, TRUE);
+  MoveWindow(userEdit, 116, y + 54, 180, 28, TRUE);
+  MoveWindow(passLabel, 312, y + 58, 70, 24, TRUE);
+  MoveWindow(passEdit, 386, y + 54, 210, 28, TRUE);
+  MoveWindow(connectBtn, 24, y + 94, 172, 38, TRUE);
+  MoveWindow(stopBtn, 208, y + 94, 150, 38, TRUE);
+  MoveWindow(findBtn, 370, y + 94, 188, 38, TRUE);
+  MoveWindow(siteBtn, 570, y + 94, 200, 38, TRUE);
+  MoveWindow(statusText, 24, y + 142, w - 48, 42, TRUE);
+  MoveWindow(notes, 24, y + 188, w - 48, 42, TRUE);
+  MoveWindow(logLabel, 24, y + 234, w - 48, 20, TRUE);
+  MoveWindow(logBox, 24, y + 256, w - 48, 48, TRUE);
 }
 static void init_ui(void) {
   font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -662,11 +725,13 @@ static void init_ui(void) {
   heading =
       CreateFontW(-29, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                   DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-  title = control(L"STATIC", L"LocalVPN  /  публичные VPN-серверы", SS_LEFT, 0);
+  title = control(L"STATIC", L"LocalVPN SSTP  /  встроенный VPN Windows",
+                  SS_LEFT, 0);
   SendMessageW(title, WM_SETFONT, (WPARAM)heading, TRUE);
-  subtitle =
-      control(L"STATIC", L"Выберите страну → проверьте сервер → подключитесь",
-              SS_LEFT, 0);
+  subtitle = control(L"STATIC",
+                     L"Без стороннего VPN-движка и драйвера · Только SSTP · "
+                     L"Никаких установщиков",
+                     SS_LEFT, 0);
   country = control(WC_COMBOBOXW, L"",
                     CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
                     ID_COUNTRY);
@@ -674,10 +739,10 @@ static void init_ui(void) {
   ComboBox_SetCurSel(country, 0);
   refreshBtn = control(L"BUTTON", L"Обновить страны",
                        BS_PUSHBUTTON | WS_TABSTOP, ID_REFRESH);
-  probeBtn = control(L"BUTTON", L"Проверить сервер", BS_PUSHBUTTON | WS_TABSTOP,
-                     ID_PROBE);
-  installBtn = control(L"BUTTON", L"Установить OpenVPN ↗",
-                       BS_PUSHBUTTON | WS_TABSTOP, ID_INSTALL);
+  probeBtn = control(L"BUTTON", L"Проверить TCP 443",
+                     BS_PUSHBUTTON | WS_TABSTOP, ID_PROBE);
+  helpBtn = control(L"BUTTON", L"Как подключиться?", BS_PUSHBUTTON | WS_TABSTOP,
+                    ID_HELP);
   list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT |
                              LVS_SINGLESEL | LVS_SHOWSELALWAYS,
@@ -686,39 +751,56 @@ static void init_ui(void) {
   SendMessageW(list, WM_SETFONT, (WPARAM)font, TRUE);
   ListView_SetExtendedListViewStyle(
       list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
-  wchar_t *names[] = {L"Страна",  L"IP сервера", L"Мбит/с*",
-                      L"Сессии*", L"Задержка*",  L"Проверка с этого ПК"};
-  int widths[] = {174, 146, 90, 90, 100, 225};
-  for (int i = 0; i < 6; i++) {
+  wchar_t *names[] = {L"Страна", L"DNS-кандидат SSTP", L"IP из каталога",
+                      L"Мбит/с*", L"Проверка с этого ПК"};
+  int widths[] = {140, 254, 136, 80, 290};
+  for (int i = 0; i < 5; i++) {
     LVCOLUMNW c = {0};
     c.mask = LVCF_TEXT | LVCF_WIDTH;
     c.pszText = names[i];
     c.cx = widths[i];
     ListView_InsertColumn(list, i, &c);
   }
-  connectBtn = control(L"BUTTON", L"Подключиться",
+  hostLabel = control(L"STATIC",
+                      L"SSTP-сервер (DNS-имя; можно ввести свой). Каталог не "
+                      L"подтверждает поддержку SSTP:",
+                      SS_LEFT, 0);
+  hostEdit =
+      control(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, ID_HOST);
+  SendMessageW(hostEdit, EM_SETLIMITTEXT, 127, 0);
+  userLabel = control(L"STATIC", L"Пользователь", SS_LEFT, 0);
+  userEdit = control(L"EDIT", L"vpn", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                     ID_USER);
+  SendMessageW(userEdit, EM_SETLIMITTEXT, UNLEN, 0);
+  passLabel = control(L"STATIC", L"Пароль", SS_LEFT, 0);
+  passEdit =
+      control(L"EDIT", L"vpn",
+              WS_BORDER | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP, ID_PASS);
+  SendMessageW(passEdit, EM_SETLIMITTEXT, PWLEN, 0);
+  connectBtn = control(L"BUTTON", L"Подключить SSTP",
                        BS_DEFPUSHBUTTON | WS_TABSTOP, ID_CONNECT);
   stopBtn =
       control(L"BUTTON", L"Отключиться", BS_PUSHBUTTON | WS_TABSTOP, ID_STOP);
-  findBtn = control(L"BUTTON", L"Найти доступный", BS_PUSHBUTTON | WS_TABSTOP,
-                    ID_FIND);
+  findBtn =
+      control(L"BUTTON", L"Найти TCP 443", BS_PUSHBUTTON | WS_TABSTOP, ID_FIND);
   siteBtn = control(L"BUTTON", L"Проверить внешний IP ↗",
                     BS_PUSHBUTTON | WS_TABSTOP, ID_SITE);
-  statusText = control(L"STATIC", L"Готово к загрузке серверов.", SS_LEFT, 0);
+  statusText =
+      control(L"STATIC",
+              L"Готово. Можно загрузить каталог или ввести свой SSTP-сервер.",
+              SS_LEFT, 0);
   notes = control(
       L"STATIC",
-      L"* Скорость, сессии и задержка — данные VPN Gate, не измерение с вашего "
-      L"ПК. Проверка TCP ≠ рабочий VPN.\nПубличные серверы могут вести "
-      L"журналы. Kill switch отсутствует; при обрыве возможен прямой доступ.",
+      L"* Скорость — сведения VPN Gate. Доступность TCP 443 не подтверждает "
+      L"SSTP или интернет.\nПубличные VPN могут вести журналы. Kill switch "
+      L"нет; возможны прямой трафик и IPv6/DNS-утечки.",
       SS_LEFT, 0);
-  logLabel = control(
-      L"STATIC", L"Журнал OpenVPN (последние 64 КБ; может содержать ваш IP):",
-      SS_LEFT, 0);
-  logBox = control(L"EDIT", L"Здесь появится журнал подключения.",
+  logLabel =
+      control(L"STATIC", L"События Windows RAS (без пароля):", SS_LEFT, 0);
+  logBox = control(L"EDIT", L"",
                    ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL |
                        WS_BORDER,
                    ID_LOG);
-  (void)logVisible;
   controls();
   layout();
   SetTimer(window, 1, 750, NULL);
@@ -735,37 +817,56 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       layout();
     return 0;
   case WM_GETMINMAXINFO:
-    ((MINMAXINFO *)lp)->ptMinTrackSize.x = 1000;
-    ((MINMAXINFO *)lp)->ptMinTrackSize.y = 650;
+    ((MINMAXINFO *)lp)->ptMinTrackSize.x = 1040;
+    ((MINMAXINFO *)lp)->ptMinTrackSize.y = 790;
     return 0;
+  case WM_NOTIFY: {
+    NMHDR *header = (NMHDR *)lp;
+    if (header->idFrom == ID_LIST && header->code == LVN_ITEMCHANGED && !busy &&
+        !ras) {
+      NMLISTVIEW *change = (NMLISTVIEW *)lp;
+      if (change->uNewState & LVIS_SELECTED)
+        select_host();
+    }
+    return 0;
+  }
   case WM_COMMAND:
     switch (LOWORD(wp)) {
     case ID_REFRESH:
-      if (!busy && !process)
+      if (!busy && !ras)
         refresh();
       break;
     case ID_COUNTRY:
-      if (HIWORD(wp) == CBN_SELCHANGE && !busy && !process)
+      if (HIWORD(wp) == CBN_SELCHANGE && !busy && !ras)
         fill_list();
       break;
     case ID_PROBE:
-      if (!busy && !process)
+      if (!busy && !ras)
         probe();
       break;
+    case ID_FIND:
+      if (!busy && !ras)
+        find_server();
+      break;
     case ID_CONNECT:
-      if (!busy && !process)
+      if (!busy && !ras)
         connect_vpn();
       break;
     case ID_STOP:
       disconnect_vpn();
       break;
-    case ID_INSTALL:
-      ShellExecuteW(h, L"open", L"https://openvpn.net/community-downloads/",
-                    NULL, NULL, SW_SHOWNORMAL);
-      break;
-    case ID_FIND:
-      if (!busy && !process)
-        find_server();
+    case ID_HELP:
+      MessageBoxW(
+          h,
+          L"1. Выберите страну и кандидата или введите свой SSTP "
+          L"DNS-сервер.\n2. Для VPN Gate обычно логин/пароль vpn / vpn.\n3. "
+          L"«Найти TCP 443» проверяет до 12 IP, но не SSTP.\n4. Нажмите "
+          L"«Подключить SSTP». Только Windows RAS может подтвердить "
+          L"туннель.\n5. После попытки пароль стирается — введите его заново "
+          L"для следующей попытки.\n\nНичего дополнительно устанавливать не "
+          L"нужно. WAN Miniport (SSTP) и службы VPN Windows должны быть "
+          L"исправны. Сертификаты проверяет Windows; проверки не отключаются.",
+          APP_NAME, MB_ICONINFORMATION);
       break;
     case ID_SITE:
       ShellExecuteW(h, L"open", L"https://www.vpngate.net/en/", NULL, NULL,
@@ -793,17 +894,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       fill_list();
       wchar_t text[256];
       swprintf(text, 256,
-               L"Загружено TCP-серверов: %zu · стран: %ld. Выберите сервер и "
-               L"проверьте доступность.",
+               L"Кандидатов: %zu · стран: %ld. Поддержка SSTP в каталоге не "
+               L"указана; подключение проверит Windows.",
                catalog.count, (long)ComboBox_GetCount(country) - 1);
       status(text);
     } else
-      status(r ? r->error : L"Недостаточно памяти для загрузки серверов.");
+      status(r ? r->error : L"Недостаточно памяти для каталога.");
     if (r) {
-      if (r->cat) {
-        catalog_free(r->cat);
-        free(r->cat);
-      }
+      free(r->cat);
       free(r);
     }
     controls();
@@ -813,40 +911,48 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Probe *p = (Probe *)lp;
     busy = 0;
     if (p) {
-      wchar_t text[100];
+      wchar_t text[160];
       if (p->ms >= 0)
-        swprintf(text, 100, L"TCP доступен · %d мс", p->ms);
+        swprintf(text, 160, L"TCP 443: %d мс; SSTP неизвестен", p->ms);
       else
-        lstrcpyW(text, L"Нет ответа / закрыт");
+        lstrcpyW(text, L"TCP 443 не ответил");
       if (p->row >= 0)
-        ListView_SetItemText(list, p->row, 5, text);
+        ListView_SetItemText(list, p->row, 4, text);
       if (wp && p->ms >= 0) {
         ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_SetItemState(list, p->row, LVIS_SELECTED | LVIS_FOCUSED,
                               LVIS_SELECTED | LVIS_FOCUSED);
         ListView_EnsureVisible(list, p->row, FALSE);
+        select_host();
       }
       if (p->ms >= 0)
-        status(L"TCP-порт доступен. Это ещё не VPN: нажмите «Подключиться» для "
-               L"проверки туннеля.");
-      else if (wp)
-        status(L"Среди проверенных кандидатов доступных нет (проверено до 12). "
-               L"Попробуйте другую страну или обновите список.");
+        status(L"TCP 443 по IP доступен. TLS/SSTP не проверены, DNS может "
+               L"указывать на другой IP. Попробуйте «Подключить SSTP».");
       else
-        status(L"Сервер не ответил за 4 секунды. Попробуйте другой сервер или "
-               L"страну.");
+        status(wp ? L"Среди проверенных IP (до 12) TCP 443 недоступен. "
+                    L"Попробуйте другую страну или свой SSTP-сервер."
+                  : L"TCP 443 не ответил. Попробуйте другого кандидата.");
       free(p);
     } else
       status(L"Недостаточно памяти для проверки.");
     controls();
     return 0;
   }
+  case WM_RAS_EVENT: {
+    RasEvent *e = (RasEvent *)lp;
+    if (e) {
+      if (ras && e->conn == ras)
+        handle_ras_state(e->state, e->error);
+      free(e);
+    }
+    return 0;
+  }
   case WM_TIMER:
     tick();
     return 0;
   case WM_CLOSE:
-    if (process) {
-      if (MessageBoxW(h, L"Отключить VPN и закрыть приложение?", APP_NAME,
+    if (ras) {
+      if (MessageBoxW(h, L"Отключить SSTP и закрыть приложение?", APP_NAME,
                       MB_YESNO | MB_ICONQUESTION) == IDYES) {
         closeAfter = 1;
         disconnect_vpn();
@@ -856,18 +962,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     DestroyWindow(h);
     return 0;
   case WM_QUERYENDSESSION:
-    if (process)
-      SetEvent(exitEvent);
+    if (ras)
+      RasHangUpW(ras);
     return TRUE;
   case WM_ENDSESSION:
-    if (wp && process) {
-      SetEvent(exitEvent);
-      WaitForSingleObject(process, 5000);
-      cleanup();
-    }
+    if (wp && ras)
+      RasHangUpW(ras);
     return 0;
   case WM_DESTROY:
     KillTimer(h, 1);
+    SetWindowTextW(passEdit, L"");
     catalog_free(&catalog);
     DeleteObject(font);
     DeleteObject(heading);
@@ -880,10 +984,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command,
                     int show) {
   (void)previous;
   (void)command;
-  HANDLE single =
-      CreateMutexW(NULL, FALSE, L"Local\\LocalVPN.Desktop.Singleton");
+  HANDLE single = CreateMutexW(NULL, FALSE, L"Local\\LocalVPN.SSTP.Singleton");
   if (!single || GetLastError() == ERROR_ALREADY_EXISTS) {
-    MessageBoxW(NULL, L"LocalVPN уже запущен.", APP_NAME, MB_ICONINFORMATION);
+    MessageBoxW(NULL, L"LocalVPN SSTP уже запущен.", APP_NAME,
+                MB_ICONINFORMATION);
     if (single)
       CloseHandle(single);
     return 0;
@@ -903,11 +1007,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command,
   wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
   wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
   wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-  wc.lpszClassName = L"LocalVPN.Desktop";
+  wc.lpszClassName = L"LocalVPN.SSTP";
   RegisterClassW(&wc);
-  HWND h = CreateWindowExW(0, wc.lpszClassName, L"LocalVPN — Windows x64",
+  HWND h = CreateWindowExW(0, wc.lpszClassName,
+                           L"LocalVPN SSTP — без стороннего VPN-клиента",
                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                           1040, 720, NULL, NULL, instance, NULL);
+                           1080, 840, NULL, NULL, instance, NULL);
   if (!h) {
     WSACleanup();
     CloseHandle(single);

@@ -26,12 +26,12 @@ def main():
         "-municode", "-Wl,--subsystem,windows",
         "src/winmain.c", "src/catalog.c", ".cache/app.res",
         "-lcomctl32", "-lwinhttp", "-lws2_32", "-lshell32", "-ladvapi32",
-        "-lbcrypt", "-lgdi32", "-lole32", "-o", "release/LocalVPN.exe",
+        "-lbcrypt", "-lgdi32", "-lrasapi32", "-o", "release/LocalVPN-SSTP.exe",
     )
-    binary = ROOT / "release/LocalVPN.exe"
+    binary = ROOT / "release/LocalVPN-SSTP.exe"
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     (ROOT / "release/SHA256SUMS.txt").write_text(
-        f"{digest}  LocalVPN.exe\n", encoding="ascii"
+        f"{digest}  LocalVPN-SSTP.exe\n", encoding="ascii"
     )
     print(f"Built {binary.name}: {binary.stat().st_size:,} bytes\nSHA256: {digest}")
 

@@ -1,4 +1,4 @@
-name: Build and test LocalVPN
+name: Build and test LocalVPN SSTP
 on:
   push:
   pull_request:
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Test parser and profile security with sanitizers
+      - name: Test SSTP metadata and hostname validation with sanitizers
         run: |
           mkdir -p .cache
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -g -Isrc src/catalog.c tests/test_core.c -o .cache/test-core
@@ -22,14 +22,14 @@ jobs:
         run: python -m pip install ziglang==0.13.0
       - name: Build Windows x64 EXE and checksum
         run: python scripts/build.py
-      - name: Verify PE architecture, GUI subsystem, UAC, ASLR, DEP and checksum
+      - name: Verify PE architecture, GUI subsystem, no elevation, native RAS, ASLR, DEP and checksum
         run: python tests/test_binary.py
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: LocalVPN-Windows-x64
+          name: LocalVPN-SSTP-Windows-x64
           path: |
-            release/LocalVPN.exe
+            release/LocalVPN-SSTP.exe
             release/SHA256SUMS.txt
             release/README-RU.txt
           if-no-files-found: error
