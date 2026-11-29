@@ -1,5 +1,8 @@
 // World builder: arena, props, sky, lights, dust, graphics hooks.
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   asphaltTexture, concreteTexture, metalTexture, brickTexture, woodTexture,
   glowSpriteTexture, moonTexture, starTexture,
@@ -19,8 +22,18 @@ export class Environment {
     this.moonLight = null;
     this.envTex = null;
     this._t = 0;
+    // forest map state
+    this.forest = null;
+    this.groundMeshes = [];
+    this.yardOnly = [];      // meshes hidden once the forest map is on
+    this._boundsX = ARENA;
+    this._boundsZ = ARENA;
+    this._heightGrid = null; // { x0, z0, cell, nx, nz, data }
     this.build();
   }
+
+  get boundsX() { return this._boundsX; }
+  get boundsZ() { return this._boundsZ; }
 
   build() {
     const scene = this.scene;
@@ -80,9 +93,9 @@ export class Environment {
     scene.add(moon);
 
     // ---------- lights ----------
-    scene.add(new THREE.HemisphereLight(0x33446b, 0x0a0b0d, 0.8));
+    scene.add(new THREE.HemisphereLight(0x33446b, 0x0a0b0d, 1.05));
 
-    const moonLight = new THREE.DirectionalLight(0x9db4ff, 0.85);
+    const moonLight = new THREE.DirectionalLight(0x9db4ff, 1.15);
     moonLight.position.set(-60, 90, -80);
     moonLight.castShadow = true;
     moonLight.shadow.mapSize.set(2048, 2048);
@@ -110,6 +123,7 @@ export class Environment {
     scene.add(ground);
     this.shootables.push(ground);
     this.ground = ground;
+    this.yardOnly.push(ground);
 
     // painted zone circle
     const ring = new THREE.Mesh(
@@ -119,6 +133,7 @@ export class Environment {
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.02;
     scene.add(ring);
+    this.yardOnly.push(ring);
 
     // ---------- perimeter walls ----------
     const wallMat = new THREE.MeshStandardMaterial({
@@ -132,6 +147,7 @@ export class Environment {
       scene.add(m);
       this.shootables.push(m);
       this.addCollider(m);
+      this.yardOnly.push(m);
     };
     const L = ARENA * 2 + 2;
     mkWall(L, 1.4, 0, -ARENA - 0.7);
@@ -148,6 +164,7 @@ export class Environment {
       const c = new THREE.Mesh(new THREE.BoxGeometry(w, 0.25, d), capMat);
       c.position.set(x, wallH + 0.12, z);
       scene.add(c);
+      this.yardOnly.push(c);
     });
 
     // ---------- container blocks ----------
@@ -313,6 +330,174 @@ export class Environment {
     // ---------- environment map (for metal reflections) ----------
     this.buildEnvMap();
     scene.environment = this.envTex;
+  }
+
+  // ---------------- forest map ----------------
+  async loadForest(url = 'models/forest.glb') {
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    const gltf = await loader.loadAsync(url);
+    const root = gltf.scene;
+    const K = 4.5;
+    root.scale.setScalar(K);
+    root.updateMatrixWorld(true);
+    let bb = new THREE.Box3().setFromObject(root);
+    root.position.x -= (bb.min.x + bb.max.x) / 2;
+    root.position.z -= (bb.min.z + bb.max.z) / 2;
+    root.position.y += -0.3 - bb.min.y;
+    root.updateMatrixWorld(true);
+    bb = new THREE.Box3().setFromObject(root);
+    this.forest = root;
+
+    // classify + night grade, and collect geometries for merging
+    // (1480 separate draw calls crash SwiftShader — merge to a handful)
+    const box = new THREE.Box3();
+    const size = new THREE.Vector3();
+    const groups = new Map(); // material+layout key → { mat, geos }
+    const originals = [];
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      box.setFromObject(o);
+      box.getSize(size);
+      const foot = Math.max(size.x, size.z);
+      const mat = Array.isArray(o.material) ? o.material[0] : o.material;
+      for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
+        if (m.color) m.color.multiplyScalar(0.68); // night grade
+        if (m.emissive && m.emissiveIntensity !== undefined) m.emissiveIntensity *= 0.4;
+      }
+      if (foot > 5) {
+        this.groundMeshes.push(o); // used for the height grid (originals, world-space)
+      } else if (size.y > 1.6) {
+        // tree: collide with a trunk-sized core
+        const c = box.getCenter(new THREE.Vector3());
+        this.colliders.push(new THREE.Box3(
+          new THREE.Vector3(c.x - foot * 0.24, box.min.y, c.z - foot * 0.24),
+          new THREE.Vector3(c.x + foot * 0.24, Math.min(box.max.y, box.min.y + 6), c.z + foot * 0.24),
+        ));
+      } else if (foot > 1.3 && size.y > 0.55) {
+        this.colliders.push(box.clone()); // big rocks / stumps
+      }
+      // merge prep
+      const geo = o.geometry;
+      o.receiveShadow = true;
+      const cShadow = foot < 4 && size.y > 1.5;
+      if (geo && mat) {
+        const attrs = Object.keys(geo.attributes).sort().join(',');
+        const key = `${mat.uuid}|${attrs}|${geo.index ? 'i' : 'n'}|${cShadow ? 1 : 0}`;
+        if (!groups.has(key)) groups.set(key, { mat, geos: [], cShadow });
+        const g = geo.clone();
+        g.applyMatrix4(o.matrixWorld);
+        groups.get(key).geos.push(g);
+      }
+      originals.push(o);
+    });
+
+    // height grid from original terrain meshes (world matrices still valid)
+    this._buildHeightGrid(bb);
+
+    // drop originals, add merged meshes straight to the scene
+    for (const o of originals) o.parent?.remove(o);
+    const mergedMeshes = [];
+    for (const { mat, geos, cShadow } of groups.values()) {
+      if (!geos.length) continue;
+      const merged = geos.length === 1 ? geos[0] : mergeGeometries(geos, false);
+      if (!merged) { console.warn('forest merge failed for a group'); continue; }
+      const mesh = new THREE.Mesh(merged, mat);
+      mesh.castShadow = !!cShadow;
+      mesh.receiveShadow = true;
+      mesh.matrixAutoUpdate = false;
+      this.scene.add(mesh);
+      mergedMeshes.push(mesh);
+      this.shootables.push(mesh);
+      for (const g of geos) if (g !== merged) g.dispose?.();
+    }
+
+    // bounds: stay inside the tree line
+    this._boundsX = Math.max(12, Math.min(40, (bb.max.x - bb.min.x) / 2 - 3));
+    this._boundsZ = Math.max(8, Math.min(19, (bb.max.z - bb.min.z) / 2 - 2.5));
+
+    // yard-specific visuals off (walls, asphalt, zone ring)
+    for (const m of this.yardOnly) m.visible = false;
+    this.colliders = this.colliders.filter((b) => {
+      const w = b.max.x - b.min.x, d = b.max.z - b.min.z;
+      return !(w > 70 || d > 70); // the four perimeter walls
+    });
+
+    return {
+      size: bb.getSize(new THREE.Vector3()),
+      boundsX: this._boundsX, boundsZ: this._boundsZ,
+      meshes: mergedMeshes.length,
+    };
+  }
+
+  _buildHeightGrid(bb) {
+    const cell = 0.5;
+    const nx = Math.ceil((bb.max.x - bb.min.x) / cell) + 2;
+    const nz = Math.ceil((bb.max.z - bb.min.z) / cell) + 2;
+    const data = new Float32Array(nx * nz).fill(-Infinity);
+    const p0 = new THREE.Vector3(), p1 = new THREE.Vector3(), p2 = new THREE.Vector3();
+    for (const gm of this.groundMeshes) {
+      const geo = gm.geometry;
+      const pos = geo.attributes.position;
+      if (!pos) continue;
+      const idx = geo.index;
+      const count = idx ? idx.count : pos.count;
+      gm.updateWorldMatrix(true, false);
+      for (let i = 0; i < count; i += 3) {
+        const i0 = idx ? idx.getX(i) : i;
+        const i1 = idx ? idx.getX(i + 1) : i + 1;
+        const i2 = idx ? idx.getX(i + 2) : i + 2;
+        p0.fromBufferAttribute(pos, i0).applyMatrix4(gm.matrixWorld);
+        p1.fromBufferAttribute(pos, i1).applyMatrix4(gm.matrixWorld);
+        p2.fromBufferAttribute(pos, i2).applyMatrix4(gm.matrixWorld);
+        const minX = Math.min(p0.x, p1.x, p2.x), maxX = Math.max(p0.x, p1.x, p2.x);
+        const minZ = Math.min(p0.z, p1.z, p2.z), maxZ = Math.max(p0.z, p1.z, p2.z);
+        const cx0 = Math.max(0, Math.floor((minX - bb.min.x) / cell));
+        const cx1 = Math.min(nx - 1, Math.ceil((maxX - bb.min.x) / cell));
+        const cz0 = Math.max(0, Math.floor((minZ - bb.min.z) / cell));
+        const cz1 = Math.min(nz - 1, Math.ceil((maxZ - bb.min.z) / cell));
+        if (cx1 < cx0 || cz1 < cz0) continue;
+        // plane y = f(x,z) from the triangle
+        const ux = p1.x - p0.x, uz = p1.z - p0.z, uy = p1.y - p0.y;
+        const wx = p2.x - p0.x, wz = p2.z - p0.z, wy = p2.y - p0.y;
+        const ny = ux * wz - uz * wx; // 2*area (signed) — skip near-vertical
+        if (Math.abs(ny) < 1e-9) continue;
+        const den = ny;
+        for (let cz = cz0; cz <= cz1; cz++) {
+          const pz = bb.min.z + (cz + 0.5) * cell;
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const px = bb.min.x + (cx + 0.5) * cell;
+            // barycentric in XZ
+            const dx = px - p0.x, dz = pz - p0.z;
+            const a = (dx * wz - dz * wx) / den; // weight of p1
+            const b = (ux * dz - uz * dx) / den; // weight of p2
+            if (a < -0.01 || b < -0.01 || a + b > 1.01) continue;
+            const y = p0.y + a * uy + b * wy;
+            const k = cz * nx + cx;
+            if (y > data[k]) data[k] = y;
+          }
+        }
+      }
+    }
+    for (let k = 0; k < data.length; k++) {
+      if (data[k] === -Infinity) data[k] = 0;
+    }
+    this._heightGrid = { x0: bb.min.x, z0: bb.min.z, cell, nx, nz, data };
+  }
+
+  /** Terrain height at world (x, z); 0 outside the forest. */
+  groundHeight(x, z) {
+    const g = this._heightGrid;
+    if (!g) return 0;
+    const fx = (x - g.x0) / g.cell;
+    const fz = (z - g.z0) / g.cell;
+    if (fx < 0 || fz < 0 || fx >= g.nx - 1 || fz >= g.nz - 1) return 0;
+    const x0 = Math.floor(fx), z0 = Math.floor(fz);
+    const tx = fx - x0, tz = fz - z0;
+    const d = g.data;
+    const h00 = d[z0 * g.nx + x0], h10 = d[z0 * g.nx + x0 + 1];
+    const h01 = d[(z0 + 1) * g.nx + x0], h11 = d[(z0 + 1) * g.nx + x0 + 1];
+    return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
   }
 
   buildEnvMap() {

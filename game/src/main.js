@@ -25,7 +25,7 @@ const renderer = new THREE.WebGLRenderer({
   canvas, antialias: false, powerPreference: 'high-performance', stencil: false,
 });
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.12;
+renderer.toneMappingExposure = 1.2;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -45,6 +45,7 @@ const hooks = {
   onWaveBanner: (n) => waveBanner(n),
   onGameOver: (stats) => gameOver(stats),
   onFlash: () => {},
+  onWaveCleared: () => { if (!game.gameOver) openShop(true); },
 };
 
 const game = new Game({ scene, camera, env, audio, settings, hooks });
@@ -81,7 +82,7 @@ function setMode(m) {
   if (game.gunMount) game.gunMount.visible = session && m !== 'menu';
   if (game.flashlight) {
     const want = session && m !== 'menu' && game.flashOn;
-    game.flashlight.intensity = want ? 55 : 0;
+    game.flashlight.intensity = want ? 70 : 0;
   }
 }
 
@@ -206,6 +207,7 @@ function hudUpdate(s) {
   fill.classList.toggle('crit', s.hp <= 30);
   $('#ammo-mag').textContent = String(s.mag).padStart(2, '0');
   $('#ammo-reserve').textContent = s.reserve;
+  if (s.ammoLabel) $('#ammo-label').textContent = s.ammoLabel;
   $('#hud-score').textContent = s.score;
   $('#hud-wave').textContent = s.wave;
   $('#hud-alive').textContent = s.alive;
@@ -325,6 +327,60 @@ function resumeGame() {
   lockPointer();
 }
 
+// ---------------------------------------------------------------- shop
+let shopFrom = 'pause';
+
+function openShop(auto = false) {
+  if (game.gameOver) return;
+  if (!auto && mode !== 'pause' && mode !== 'game') return;
+  if (mode === 'shop') return;
+  shopFrom = mode === 'game' ? 'game' : 'pause';
+  game.paused = true;
+  setMode('shop');
+  showScreen('screen-shop');
+  renderShop();
+  $('#shop-hint').textContent = 'Оружие покупается один раз. Патроны и аптечки — за каждый выкуп.';
+  document.exitPointerLock?.();
+}
+
+function closeShop() {
+  showScreen('');
+  if (shopFrom === 'game' && !game.gameOver) {
+    setMode('game');
+    game.paused = false;
+    audio.resume();
+    lockPointer();
+  } else {
+    setMode('pause');
+    $('#pause-wave').textContent = game.wave || 1;
+    $('#pause-score').textContent = game.score;
+    $('#pause-kills').textContent = game.kills;
+    showScreen('screen-pause');
+  }
+}
+
+function renderShop() {
+  $('#shop-score').textContent = game.score;
+  const box = $('#shop-items');
+  box.innerHTML = '';
+  for (const item of game.shopItems()) {
+    const el = document.createElement('button');
+    const poor = game.score < item.price;
+    el.className = 'shop-item' + (item.owned ? ' owned' : '') + (poor ? ' poor' : '');
+    el.innerHTML = `<b>${item.name}</b><span>${item.desc}</span>` +
+      `<em>${item.owned ? 'КУПЛЕНО' : item.price + ' очков'}</em>`;
+    el.addEventListener('click', () => {
+      audio.uiClick();
+      const res = game.buy(item);
+      if (!res.ok) $('#shop-hint').textContent = res.reason || 'недоступно';
+      else if (res.bought) $('#shop-hint').textContent = `${item.name} куплено — переключение: клавиши 1-4`;
+      else $('#shop-hint').textContent = 'Готово';
+      renderShop();
+    });
+    box.appendChild(el);
+  }
+}
+
 function quitToMenu() {
   game.stop();
   cinematicActive = true;
@@ -361,17 +417,24 @@ document.addEventListener('click', (e) => {
     case 'restart': startGame(); break;
     case 'quit-to-menu': quitToMenu(); break;
     case 'quit': window.close(); break;
+    case 'open-shop': openShop(); break;
+    case 'close-shop': closeShop(); break;
   }
 });
 document.addEventListener('pointerover', (e) => {
   if (e.target.closest('.mbtn, .fbtn, .tab, .seg button')) audio.uiHover();
 });
 
-// Esc handling outside pointer lock (menus)
+// Esc / B handling outside pointer lock (menus)
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (mode === 'settings') $('#btn-settings-back').click();
     else if (mode === 'controls' || mode === 'credits') { setMode('menu'); showScreen('screen-menu'); }
+    else if (mode === 'shop') closeShop();
+  }
+  if (e.code === 'KeyB') {
+    if (mode === 'pause') openShop();
+    else if (mode === 'shop') closeShop();
   }
 });
 
@@ -465,6 +528,20 @@ tick();
 // debug handle (harmless in production)
 window.__ds = {
   game,
+  env,
+  THREE,
   get mode() { return mode; },
   stats: () => ({ mode, paused: game.paused, enabled: game.enabled, t: time, lock: !!document.pointerLockElement }),
+  cineOff: () => { cinematicActive = false; },
+  shopOpen: (auto) => openShop(!!auto),
+  // in-page capture: Page.captureScreenshot kills SwiftShader on this scene,
+  // reading the WebGL canvas right after a render is safe
+  grab: () => {
+    if (new URLSearchParams(location.search).has('plain')) {
+      renderer.render(scene, camera); // bypass postfx (its readback crashes SwiftShader)
+    } else {
+      postfx.render(1 / 60);
+    }
+    return renderer.domElement.toDataURL('image/png');
+  },
 };

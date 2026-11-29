@@ -179,9 +179,12 @@
           <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>движение</span></div>
           <div><kbd>SHIFT</kbd><span>ускорение</span></div>
           <div><kbd>SPACE</kbd><span>прыжок</span></div>
-          <div><kbd>ЛКМ</kbd><span>стрельба (автомат)</span></div>
+          <div><kbd>ЛКМ</kbd><span>стрельба</span></div>
+          <div><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><span>смена оружия</span></div>
+          <div><kbd>КОЛЕСО</kbd><span>переключение оружия</span></div>
           <div><kbd>R</kbd><span>перезарядка магазина</span></div>
           <div><kbd>F</kbd><span>фонарик</span></div>
+          <div><kbd>B</kbd><span>арсенал (магазин)</span></div>
           <div><kbd>ESC</kbd><span>пауза</span></div>
         </div>
         <p class="hint">Целься в голову — попадание «в голову» мгновенно убивает. За каждую волну даётся боезапас и аптечка.</p>
@@ -196,11 +199,17 @@
       <div class="panel-head"><h2>ОБ ИГРЕ</h2></div>
       <div class="panel-body credits-body">
         <p><b>DEAD SECTOR</b> — трёхмерный шутер про зомби на WebGL (three.js + Electron).</p>
-        <p><b>Модели (Sketchfab, CC&nbsp;BY&nbsp;4.0):</b><br/>
-           · «Zombie Hazmat» — <i>LxNazarov</i><br/>
-           · «FPS AK-74m animations» — <i>Cransh</i><br/>
+        <p><b>Модели:</b><br/>
+           · «Zombie Hazmat» — <i>LxNazarov</i> (Sketchfab, CC&nbsp;BY&nbsp;4.0)<br/>
+           · «FPS AK-74m» — <i>Cransh</i> (Sketchfab, CC&nbsp;BY&nbsp;4.0)<br/>
+           · «FPS Pistol Arms» — <i>Cransh</i> (CC&nbsp;BY&nbsp;4.0, via zombie-alley)<br/>
+           · Пистолеты/винтовки — <i>Quaternius</i> (CC0, poly.pizza)<br/>
+           · Зомби-бегун — <i>Kenney</i> (CC0)<br/>
+           · Мутант/Риппер — <i>hytopia-source</i> (MIT)<br/>
+           · Лесной ландшафт — <i>FindersKeepers</i> (MIT)<br/>
            Окружение, текстуры и звук — созданы процедурно.</p>
-        <p><b>Управление:</b> WASD, мышь, ЛКМ — огонь, R — перезарядка.</p>
+        <p><b>Управление:</b> WASD — движение, мышь — обзор, ЛКМ — огонь,
+           колесо/1–4 — смена оружия, R — перезарядка, B — магазин, Esc — пауза.</p>
         <p class="hint">Спасибо, что играешь. Не дай им подойти.</p>
       </div>
       <div class="panel-foot"><button class="fbtn" data-action="back-menu">НАЗАД</button></div>
@@ -239,7 +248,7 @@
       <div class="ammo">
         <b id="ammo-mag">30</b><span class="ammo-sep">/</span><span id="ammo-reserve">120</span>
       </div>
-      <div class="ammo-label">7.62 × 39 · AK-74M</div>
+      <div class="ammo-label" id="ammo-label">7.62 × 39 · АК-74М</div>
       <div id="reload-hint" class="hidden">ПЕРЕЗАРЯДКА…</div>
     </div>
 
@@ -259,8 +268,23 @@
       </div>
       <div class="panel-foot column">
         <button class="fbtn primary" data-action="resume">ПРОДОЛЖИТЬ</button>
+        <button class="fbtn" data-action="open-shop">АРСЕНАЛ <kbd class="kbd-inline">B</kbd></button>
         <button class="fbtn" data-action="settings">НАСТРОЙКИ</button>
         <button class="fbtn danger" data-action="quit-to-menu">В ГЛАВНОЕ МЕНЮ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SHOP ==================== -->
+  <div id="screen-shop" class="screen">
+    <div class="panel slim shop-panel">
+      <div class="panel-head"><h2>АРСЕНАЛ</h2><span class="shop-score">ОЧКИ: <b id="shop-score">0</b></span></div>
+      <div class="panel-body">
+        <div id="shop-items" class="shop-grid"></div>
+        <p class="hint" id="shop-hint">Оружие покупается один раз. Патроны и аптечки — за каждый выкуп.</p>
+      </div>
+      <div class="panel-foot column">
+        <button class="fbtn primary" data-action="close-shop">ГОТОВО <kbd class="kbd-inline">B</kbd></button>
       </div>
     </div>
   </div>

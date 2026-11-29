@@ -126,11 +126,37 @@ body { font-family: var(--font); color: var(--txt); }
 /* ============================================================
    PANELS (settings / pause / etc)
    ============================================================ */
-#screen-settings, #screen-controls, #screen-credits, #screen-pause, #screen-gameover {
+#screen-settings, #screen-controls, #screen-credits, #screen-pause, #screen-gameover, #screen-shop {
   align-items: center; justify-content: center;
   background: rgba(3, 5, 9, .55); backdrop-filter: blur(9px);
 }
 #screen-pause { background: rgba(3,5,9,.62); }
+#screen-shop { background: rgba(3,5,9,.68); }
+
+/* ---------------- shop ---------------- */
+.shop-panel { width: min(580px, 94vw); }
+.shop-score { color: var(--txt-dim); font-size: 11px; letter-spacing: .18em; white-space: nowrap; }
+.shop-score b { color: #ffd9a0; font-size: 16px; margin-left: 6px; font-variant-numeric: tabular-nums; }
+.shop-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.shop-item {
+  display: flex; flex-direction: column; gap: 3px; text-align: left;
+  background: rgba(255,255,255,.03); border: 1px solid var(--line);
+  color: var(--txt); padding: 12px 14px; cursor: pointer; font-family: var(--font);
+  clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+  transition: .15s;
+}
+.shop-item:hover { border-color: rgba(255,255,255,.4); background: rgba(255,255,255,.07); transform: translateY(-1px); }
+.shop-item b { font-size: 13.5px; letter-spacing: .08em; font-weight: 800; }
+.shop-item span { color: var(--txt-dim); font-size: 11px; }
+.shop-item em { font-style: normal; color: #ffd9a0; font-size: 12px; font-weight: 700; margin-top: 5px; letter-spacing: .06em; }
+.shop-item.owned { opacity: .5; pointer-events: none; }
+.shop-item.owned em { color: #7dcea0; }
+.shop-item.poor em { color: #ff6b74; }
+.kbd-inline {
+  display: inline-block; margin-left: 8px; padding: 2px 7px; font-size: 10px;
+  background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.25);
+  border-bottom-width: 2px; color: #fff; letter-spacing: .08em; font-family: var(--font);
+}
 
 .panel {
   width: min(760px, 94vw); max-height: 92vh; display: flex; flex-direction: column;

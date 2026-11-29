@@ -81,12 +81,13 @@ export class AudioEngine {
   }
 
   // ---------- SFX ----------
-  shoot() {
+  shoot(rate = 1) {
     if (!this.ready) return;
-    this._noise({ dur: 0.16, type: 'lowpass', freq: 5200, q: 0.6, gain: 0.9, decay: 0.14 });
-    this._noise({ dur: 0.05, type: 'highpass', freq: 3800, gain: 0.5, decay: 0.05 });
-    this._osc({ freq: 150, type: 'square', dur: 0.09, gain: 0.55, slideTo: 55 });
-    this._osc({ freq: 62, type: 'sine', dur: 0.16, gain: 0.7, slideTo: 38 });
+    const r = Math.max(0.5, Math.min(2, rate));
+    this._noise({ dur: 0.16 / r, type: 'lowpass', freq: 5200 * r, q: 0.6, gain: 0.9, decay: 0.14 / r });
+    this._noise({ dur: 0.05 / r, type: 'highpass', freq: 3800 * r, gain: 0.5, decay: 0.05 });
+    this._osc({ freq: 150 * r, type: 'square', dur: 0.09 / r, gain: 0.55, slideTo: 55 * r });
+    this._osc({ freq: 62 * r, type: 'sine', dur: 0.16 / r, gain: 0.7, slideTo: 38 });
   }
 
   dryFire() {
